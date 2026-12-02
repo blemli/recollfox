@@ -38,6 +38,7 @@ recollfox.py [--days N] [--verbose]
 - Exports each visited URL as a pair of files in `~/.recollweb/ToIndex/`:
   - `_<hash>` — metadata (URL, title, type)
   - `<hash>` — the page's HTML as fetched; Recoll extracts the text and shows the page in previews
+    - A Content-Security-Policy tag in front keeps the copy inert: opened in a browser it runs no scripts and makes no requests
 - Fetches each page itself (plain HTTP, no JavaScript), so content is not identical to what Firefox shows
   - At most 20 pages per run, 20 s and 512 KB per page
   - Skips localhost and private/internal addresses; failed fetches fall back to a stub with title and description

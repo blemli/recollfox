@@ -29,6 +29,12 @@ FETCH_TIMEOUT = 5  # seconds a server may stay silent
 FETCH_DEADLINE = 20  # seconds per page in total
 FETCH_MAX_BYTES = 512 * 1024  # read at most this much of each page
 META_CHARSET = re.compile(rb"<meta[^>]+charset", re.I)
+# Put in front of every stored page: opened in a browser, the copy runs no scripts,
+# shows no frames and makes no requests.
+CSP = (
+    b'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+    b"style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'\">"
+)
 # Ignore history older than this many days (0 = no limit); keeps the first backfill short.
 MAX_AGE_DAYS = int(os.environ.get("RECOLLFOX_DAYS", "0"))
 FIREFOX_DIRS = [
@@ -132,7 +138,8 @@ def _deadline(signum, frame):
 
 def fetch_html(url):
     """Download a page and return its HTML as bytes, or None on any failure.
-    The page is kept as-is: Recoll extracts the text itself and shows the HTML in previews.
+    The page is kept as-is behind a Content-Security-Policy tag: Recoll extracts the text
+    itself and shows the HTML in previews.
     The caller must check is_fetchable(url) first."""
     req = urllib.request.Request(
         url,
@@ -160,7 +167,7 @@ def fetch_html(url):
             raw = b'<meta charset="utf-8">' + raw.decode(charset, "replace").encode()
         except LookupError:
             pass
-    return raw
+    return CSP + raw
 
 
 def parse_args():
