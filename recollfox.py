@@ -1,28 +1,36 @@
 #!/usr/bin/env python3
 """recollfox — Export Firefox browsing history for Recoll web indexing.
 Runs from cron every minute; only exports new entries since last run.
+Silent unless --verbose is given (or something goes wrong), so cron stays quiet.
 """
 
+import argparse
 import configparser
 import fcntl
 import hashlib
 import html
 import ipaddress
 import os
+import re
+import signal
 import socket
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.request
-from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 RECOLL_WEBQUEUE = os.environ.get("RECOLL_WEBQUEUE", os.path.expanduser("~/.recollweb/ToIndex"))
 STATE_FILE = os.path.expanduser("~/.local/share/recollfox/last_visit_date")
 # Page fetching: cron runs every minute, so keep each run small.
-FETCH_LIMIT = int(os.environ.get("RECOLLFOX_FETCH_MAX", "20"))  # page fetches per run
-FETCH_TIMEOUT = 5  # seconds per page
+FETCH_LIMIT = int(os.environ.get("RECOLLFOX_FETCH_MAX", "20"))  # page fetches per run, 0 = never fetch
+FETCH_TIMEOUT = 5  # seconds a server may stay silent
+FETCH_DEADLINE = 20  # seconds per page in total
 FETCH_MAX_BYTES = 512 * 1024  # read at most this much of each page
+META_CHARSET = re.compile(rb"<meta[^>]+charset", re.I)
+# Ignore history older than this many days (0 = no limit); keeps the first backfill short.
+MAX_AGE_DAYS = int(os.environ.get("RECOLLFOX_DAYS", "0"))
 FIREFOX_DIRS = [
     os.path.expanduser("~/Library/Application Support/Firefox"),  # macOS
     os.path.expanduser("~/.mozilla/firefox"),  # Linux
@@ -65,45 +73,38 @@ def find_default_profile():
     return None
 
 
-class TextExtractor(HTMLParser):
-    """Collects the visible text of an HTML document."""
-
-    SKIP = {"script", "style", "noscript", "template", "svg"}
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.parts = []
-        self.skip = 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in self.SKIP:
-            self.skip += 1
-
-    def handle_endtag(self, tag):
-        if tag in self.SKIP and self.skip:
-            self.skip -= 1
-
-    def handle_data(self, data):
-        if not self.skip:
-            self.parts.append(data)
-
-    def text(self):
-        return " ".join(" ".join(self.parts).split())
+def online():
+    """True if there is a route to the internet. Connecting a UDP socket sends nothing,
+    it only asks the kernel for a route."""
+    for family, addr in ((socket.AF_INET, "1.1.1.1"), (socket.AF_INET6, "2606:4700:4700::1111")):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect((addr, 53))
+            return True
+        except OSError:
+            pass
+    return False
 
 
 def is_fetchable(url):
-    """Only http(s) URLs whose host resolves exclusively to public addresses."""
-    parts = urlsplit(url)
+    """True for an http(s) URL whose host resolves exclusively to public addresses,
+    False for any other URL, None if the host does not resolve."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return False
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return False
     host = parts.hostname.rstrip(".").lower()
     if host == "localhost" or host.endswith((".local", ".localhost", ".internal")):
         return False
     try:
-        port = parts.port or (443 if parts.scheme == "https" else 80)
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except (OSError, UnicodeError, ValueError):
+    except UnicodeError:  # not a valid host name
         return False
+    except OSError:
+        return None
     for info in infos:
         ip = ipaddress.ip_address(info[4][0].split("%")[0])
         if ip.version == 6 and ip.ipv4_mapped:
@@ -125,34 +126,55 @@ class PublicOnlyRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(PublicOnlyRedirect)
 
 
-def fetch_text(url):
-    """Download a page and return its visible text, or '' on any failure.
+def _deadline(signum, frame):
+    raise TimeoutError("page took too long")
+
+
+def fetch_html(url):
+    """Download a page and return its HTML as bytes, or None on any failure.
+    The page is kept as-is: Recoll extracts the text itself and shows the HTML in previews.
     The caller must check is_fetchable(url) first."""
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 (compatible; recollfox)", "Accept": "text/html"},
     )
+    signal.signal(signal.SIGALRM, _deadline)
     try:
+        signal.alarm(FETCH_DEADLINE)  # FETCH_TIMEOUT alone lets a slow trickle go on forever
         with OPENER.open(req, timeout=FETCH_TIMEOUT) as resp:
-            if "html" not in resp.headers.get("Content-Type", ""):
-                return ""
+            if "html" not in resp.headers.get_content_type():
+                return None
+            if resp.headers.get("Content-Encoding", "identity").strip().lower() != "identity":
+                return None  # compressed although we did not ask for it
             raw = resp.read(FETCH_MAX_BYTES)
-            charset = resp.headers.get_content_charset() or "utf-8"
+            charset = resp.headers.get_content_charset()
     except Exception:
-        return ""
-    try:
-        document = raw.decode(charset, "replace")
-    except LookupError:
-        document = raw.decode("utf-8", "replace")
-    parser = TextExtractor()
-    try:
-        parser.feed(document)
-    except Exception:
-        return ""
-    return parser.text()
+        return None
+    finally:
+        signal.alarm(0)
+    if not raw.strip():
+        return None
+    # A charset that is only in the HTTP header would get lost: store such a page as UTF-8.
+    if charset and not META_CHARSET.search(raw):
+        try:
+            raw = b'<meta charset="utf-8">' + raw.decode(charset, "replace").encode()
+        except LookupError:
+            pass
+    return raw
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description="Export Firefox history into Recoll's web queue.")
+    ap.add_argument("-v", "--verbose", action="store_true", help="print a summary of each run")
+    ap.add_argument(
+        "-d", "--days", type=int, default=MAX_AGE_DAYS, metavar="N",
+        help="skip history older than N days, 0 = no limit (default: $RECOLLFOX_DAYS or 0)",
+    )
+    return ap.parse_args()
 
 
 def main():
+    args = parse_args()
     places_db = find_default_profile()
     if not places_db:
         print("No Firefox profile found", file=sys.stderr)
@@ -166,8 +188,14 @@ def main():
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        print("Previous run still in progress", file=sys.stderr)
+        if args.verbose:
+            print("Previous run still in progress")
         return
+
+    if FETCH_LIMIT > 0 and not online():
+        if args.verbose:
+            print("Offline, nothing exported")
+        return  # entries exported now would never get their page text
 
     # Read last exported timestamp (Firefox uses microseconds since epoch)
     last_ts = 0
@@ -176,6 +204,9 @@ def main():
             last_ts = int(f.read().strip())
     except (FileNotFoundError, ValueError):
         pass
+    since = last_ts
+    if args.days > 0:
+        since = max(since, int((time.time() - args.days * 86400) * 1_000_000))
 
     conn = sqlite3.connect(f"file:{places_db}?immutable=1", uri=True)
     conn.text_factory = lambda b: b.decode("utf-8", "replace")
@@ -184,46 +215,66 @@ def main():
         " FROM moz_places"
         " WHERE last_visit_date > ? AND hidden = 0 AND url NOT LIKE 'place:%'"
         " ORDER BY last_visit_date ASC",
-        (last_ts,),
+        (since,),
     ).fetchall()
     conn.close()
 
-    count = 0
-    fetches = 0
-    max_ts = last_ts
-    for url, title, visit_date, description in rows:
-        if not url:
-            continue
-        body = ""
-        if is_fetchable(url):
-            if fetches >= FETCH_LIMIT:
-                break  # the rest is picked up on the next run
-            fetches += 1
-            body = fetch_text(url)
-        h = hashlib.md5(url.encode()).hexdigest()
+    count = fetches = fetched = 0
+    left = len(rows)
+    max_ts = last_ts  # every entry up to this timestamp is exported
+    todo_ts = None  # timestamp of the entry being worked on
+    try:
+        for url, title, visit_date, description in rows:
+            todo_ts = visit_date
+            if not url:
+                left -= 1
+                continue
+            page = None
+            fetchable = FETCH_LIMIT > 0 and is_fetchable(url)
+            if fetchable is not False:  # needs the network; a failed lookup counts as a fetch
+                # Entries sharing a timestamp stay together: the next run starts after max_ts
+                if fetches >= FETCH_LIMIT and visit_date > max_ts:
+                    break  # the rest is picked up on the next run
+                fetches += 1
+                if fetchable:
+                    page = fetch_html(url)
+                if page is None and not online():
+                    break  # the network went away, try again on the next run
+                fetched += page is not None
+            h = hashlib.md5(url.encode()).hexdigest()
 
-        # Recoll web queue format: paired files in the queue directory.
-        # _<hash> = metadata dot file  (url, hit type, mime type, then t:key = value)
-        # <hash>  = content file       (HTML)
+            # Recoll web queue format: paired files in the queue directory.
+            # _<hash> = metadata dot file  (url, hit type, mime type, then t:key = value)
+            # <hash>  = content file       (the page's HTML, or a stub with title and description)
 
-        with open(os.path.join(RECOLL_WEBQUEUE, f"_{h}"), "w") as f:
-            f.write(f"{url}\nWebHistory\ntext/html\nt:title = {title}\n")
+            with open(os.path.join(RECOLL_WEBQUEUE, f"_{h}"), "w") as f:
+                f.write(f"{url}\nWebHistory\ntext/html\nt:title = {title}\n")
 
-        t, d, u, b = html.escape(title), html.escape(description), html.escape(url), html.escape(body)
-        with open(os.path.join(RECOLL_WEBQUEUE, f"{h}"), "w") as f:
-            f.write(
-                f"<html><head><meta charset=\"utf-8\"><title>{t}</title></head>"
-                f"<body><h1>{t}</h1><p>{d}</p><div>{b}</div><a href=\"{u}\">{u}</a></body></html>\n"
-            )
+            if page is None:
+                t, d, u = html.escape(title), html.escape(description), html.escape(url)
+                page = (
+                    f"<html><head><meta charset=\"utf-8\"><title>{t}</title></head>"
+                    f"<body><h1>{t}</h1><p>{d}</p><a href=\"{u}\">{u}</a></body></html>\n"
+                ).encode()
+            with open(os.path.join(RECOLL_WEBQUEUE, h), "wb") as f:
+                f.write(page)
 
-        max_ts = max(max_ts, visit_date)
-        count += 1
+            max_ts = visit_date
+            count += 1
+            left -= 1
+        else:
+            todo_ts = None
+    finally:
+        # Stopped inside a group of entries with the same timestamp: redo that group next time
+        if todo_ts is not None:
+            max_ts = min(max_ts, todo_ts - 1)
+        if max_ts > last_ts:
+            with open(STATE_FILE, "w") as f:
+                f.write(str(max_ts))
 
-    if max_ts > last_ts:
-        with open(STATE_FILE, "w") as f:
-            f.write(str(max_ts))
-
-    print(f"Exported {count} entries to {RECOLL_WEBQUEUE}")
+    if args.verbose:
+        print(f"Exported {count} entries ({fetched}/{fetches} pages fetched) to {RECOLL_WEBQUEUE}"
+              + (f", {left} left for the next runs" if left else ""))
 
 
 if __name__ == "__main__":
